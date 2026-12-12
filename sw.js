@@ -1,5 +1,5 @@
 /* Lưu khung app trên máy: mở app hiện ngay, bản mới tự tải ngầm và dùng từ lần mở sau. Không lưu số liệu ở đây. */
-const C = 'quanphan-v1';
+const C = 'quanphan-v2';
 self.addEventListener('install', e => { self.skipWaiting(); e.waitUntil(caches.open(C).then(c => c.addAll(['./']))); });
 self.addEventListener('activate', e => e.waitUntil(
   caches.keys().then(ks => Promise.all(ks.filter(k => k.startsWith('quanphan-') && k !== C).map(k => caches.delete(k)))).then(() => self.clients.claim())
