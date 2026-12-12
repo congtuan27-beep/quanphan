@@ -10,6 +10,7 @@
 <meta name="apple-mobile-web-app-title" content="Quán PHAN">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
 <meta name="robots" content="noindex">
+<link rel="manifest" href="manifest.json">
 <style>
 /* màn hình nhập mã bí mật (chỉ có ở bản GitHub) */
 #lock{position:fixed;inset:0;z-index:50;background:#f4f5f7;display:flex;align-items:center;justify-content:center;padding:24px;font-family:Inter,system-ui,-apple-system,sans-serif;color:#111827}
@@ -407,6 +408,7 @@ function sendEdit(li,k,req){
   google.script.run.withSuccessHandler(r=>{
     if($('date').value.slice(0,7)!==req.date.slice(0,7))return;   // đã chuyển sang tháng khác trong lúc lưu
     dashCache={};showExisting(r.lists);setMonth(r.month,r.sheet);listMsg(k,r.text,'ok');
+    const mc=mcGet(req.date.slice(0,7));if(mc){mc.lists=r.lists;mc.month=r.month;mcPut(req.date.slice(0,7),mc)}
   }).withFailureHandler(e=>{
     ctl.forEach(b=>b.disabled=false);listMsg(k,'Lỗi: '+e.message,'err');
   }).editListItem(req);
@@ -446,11 +448,15 @@ KEYS.forEach(k=>$(k).addEventListener('input',()=>showHint(k)));
 
 /* ---- tổng chi cho quán + số mục chưa lưu (hiện trên nút Lưu) ---- */
 function cellVal(k){const v=parseAmount($(k).value);return v===null?(loaded[k]||0):isNaN(v)?0:v}
+function pendingCount(){
+  let n=KEYS.filter(k=>{const v=parseAmount($(k).value);return v!==null&&!isNaN(v)&&v!==(loaded[k]||0)}).length;
+  LISTS.forEach(k=>{for(const r of $('rows-'+k).children)if(r.querySelector('.nm').value.trim()||r.querySelector('.am').value.trim())n++});
+  return n;
+}
 function refresh(){
   const fixed=COST.reduce((s,k)=>s+cellVal(k),0);
   $('sumFixed').textContent=fixed?'Tổng '+fmt(fixed)+' đ':'';
-  let n=KEYS.filter(k=>{const v=parseAmount($(k).value);return v!==null&&!isNaN(v)&&v!==(loaded[k]||0)}).length;
-  LISTS.forEach(k=>{for(const r of $('rows-'+k).children)if(r.querySelector('.nm').value.trim()||r.querySelector('.am').value.trim())n++});
+  const n=pendingCount();
   if(!$('save').disabled)$('saveTxt').textContent=n?'Lưu '+n+' mục mới':'Lưu vào Google Sheets';
 }
 $('f').addEventListener('input',refresh);
@@ -464,6 +470,28 @@ let msgT;
 function msg(t,cls){const e=$('msg');e.className='msg '+cls;e.textContent=t;clearTimeout(msgT);if(cls==='ok')msgT=setTimeout(()=>{e.className='msg'},6000)}
 function sync(t,off){$('syncTxt').textContent=t;$('sync').classList.toggle('off',!!off)}
 
+/* ---- bộ nhớ đệm theo tháng: đổi ngày trong tháng không phải chờ mạng ---- */
+const MC={},FRESH=60e3;   // số tháng đã tải; quá 60 giây thì cập nhật ngầm
+function mcGet(ym){if(MC[ym])return MC[ym];try{const s=localStorage.getItem('phan_m_'+ym);if(s)return MC[ym]=JSON.parse(s)}catch(e){}return null}
+function mcPut(ym,m){m.at=Date.now();MC[ym]=m;try{localStorage.setItem('phan_m_'+ym,JSON.stringify(m))}catch(e){}}
+const inflight={};
+function fetchMonth(ym,cb,fail){
+  if(inflight[ym]){inflight[ym].push([cb,fail]);return}
+  inflight[ym]=[[cb,fail]];
+  google.script.run.withSuccessHandler(m=>{mcPut(ym,m);const w=inflight[ym];delete inflight[ym];w.forEach(x=>x[0]&&x[0](m))})
+    .withFailureHandler(e=>{const w=inflight[ym];delete inflight[ym];w.forEach(x=>x[1]&&x[1](e))}).getMonth(ym);
+}
+function dayOf(d){const m=mcGet(d.slice(0,7));return m&&m.days?(m.days[+d.slice(8,10)]||{}):null}
+function applyDay(d,m){
+  loaded=Object.assign({},(m.days&&m.days[+d.slice(8,10)])||{});
+  KEYS.forEach(k=>{$(k).value=loaded[k]?fmt(loaded[k]):'';showHint(k)});
+  const b=$('badge');
+  if(!m.exists){b.className='badge show warn';b.textContent=`Chưa có sheet ${m.sheet}. Khi bấm Lưu, sheet ${m.sheet} sẽ được tạo theo mẫu tháng trước và thêm vào "Dữ liệu tháng".`}
+  else if(Object.values(loaded).some(v=>v)){b.className='badge show info';b.textContent=`Ngày này đã có số trong sheet ${m.sheet}. Sửa rồi bấm Lưu để ghi đè.`}
+  else b.className='badge';
+  setMonth(m.month,m.sheet);showExisting(m.lists,d);renderWeek();
+}
+
 /* ---- dải 7 ngày của tuần đang chọn ---- */
 function renderWeek(){
   const d=$('date').value;if(!d)return;
@@ -474,6 +502,7 @@ function renderWeek(){
     b.type='button';b.innerHTML='<span>'+WS[wd]+'</span><b>'+(+s.slice(8,10))+'</b>';
     b.setAttribute('aria-label',WD[wd]+' '+dm(s)+(s===today?', hôm nay':''));
     if(s===d){b.className='on';b.setAttribute('aria-current','date')}else if(s>today)b.className='future';
+    const dd=dayOf(s);if(dd&&dd.rev)b.classList.add('has');
     b.onclick=()=>{$('date').value=s;loadDay()};
     wk.appendChild(b);
   }
@@ -486,20 +515,26 @@ $('goToday').onclick=()=>{$('date').value=todayVN();loadDay()};
 function loadDay(){
   const d=$('date').value;if(!d)return;
   renderWeek();
-  msg('','');KEYS.forEach(k=>{$(k).value='';});loaded={};allView={};listsDate=d;showExisting(null);document.querySelectorAll('.lmsg').forEach(p=>p.remove());
-  KEYS.forEach(showHint);
-  const b=$('badge');b.className='badge';
-  if(!hasGAS){b.className='badge show warn';b.textContent='Chế độ xem thử: chưa kết nối Google Sheets.';sync('Xem thử',true);return}
-  sync('Đang đọc…');
-  google.script.run.withSuccessHandler(r=>{
-    if(d!==$('date').value)return;
-    loaded=r.values||{};
-    KEYS.forEach(k=>{$(k).value=loaded[k]?fmt(loaded[k]):'';showHint(k)});
-    if(!r.exists){b.className='badge show warn';b.textContent=`Chưa có sheet ${r.sheet}. Khi bấm Lưu, sheet ${r.sheet} sẽ được tạo theo mẫu tháng trước và thêm vào "Dữ liệu tháng".`}
-    else if(Object.values(loaded).some(v=>v)){b.className='badge show info';b.textContent=`Ngày này đã có số trong sheet ${r.sheet}. Sửa rồi bấm Lưu để ghi đè.`}
-    sync('Sheet '+r.sheet);
-    setMonth(r.month,r.sheet);showExisting(r.lists,d);
-  }).withFailureHandler(e=>{b.className='badge show warn';b.textContent='Không đọc được: '+e.message;sync('Mất kết nối',true)}).getDay(d);
+  msg('','');allView={};listsDate=d;document.querySelectorAll('.lmsg').forEach(p=>p.remove());
+  if(!hasGAS){$('badge').className='badge show warn';$('badge').textContent='Chế độ xem thử: chưa kết nối Google Sheets.';sync('Xem thử',true);return}
+  const ym=d.slice(0,7),c=mcGet(ym);
+  if(c){applyDay(d,c);sync('Sheet '+c.sheet)}
+  else{KEYS.forEach(k=>{$(k).value='';});loaded={};showExisting(null);KEYS.forEach(showHint);$('badge').className='badge';sync('Đang đọc…')}
+  if(c&&Date.now()-c.at<FRESH){prefetchAround(d);return}
+  if(c)sync('Đang cập nhật…');
+  fetchMonth(ym,m=>{
+    const cur=$('date').value;if(cur.slice(0,7)!==ym)return;
+    if(!c||pendingCount()===0)applyDay(cur,m);   // đang gõ dở thì không ghi đè
+    sync('Sheet '+m.sheet);prefetchAround(cur);
+  },e=>{
+    if(!c){$('badge').className='badge show warn';$('badge').textContent='Không đọc được: '+e.message}
+    sync(c?'Số lưu trên máy':'Mất kết nối',true);
+  });
+}
+/* tải trước tháng kề bên khi dải 7 ngày chạm sang tháng khác */
+function prefetchAround(d){
+  const dt=new Date(d+'T00:00:00Z'),dow=(dt.getUTCDay()+6)%7;
+  [shiftDay(d,-dow),shiftDay(d,6-dow)].forEach(x=>{const ym=x.slice(0,7);const c=mcGet(ym);if(!c||Date.now()-c.at>FRESH*10)fetchMonth(ym,()=>renderWeek())});
 }
 
 $('date').addEventListener('change',loadDay);
@@ -526,6 +561,9 @@ $('f').addEventListener('submit',e=>{
     KEYS.forEach(k=>{const v=data[k];if(v!==null)loaded[k]=v;$(k).value=loaded[k]?fmt(loaded[k]):'';showHint(k)});
     showExisting(r.lists,data.date);
     $('badge').className='badge';
+    const ym=data.date.slice(0,7),mc=mcGet(ym)||{ym,days:{}};   // ghi luôn vào bộ nhớ trên máy
+    mc.sheet=r.sheet;mc.exists=true;mc.month=r.month;mc.lists=r.lists;mc.days=mc.days||{};
+    const dv={};KEYS.forEach(k=>{if(loaded[k])dv[k]=loaded[k]});mc.days[+data.date.slice(8,10)]=dv;mcPut(ym,mc);renderWeek();
   }).withFailureHandler(err=>{
     $('save').disabled=false;refresh();msg('Lỗi khi lưu: '+err.message,'err');
   }).saveDay(data);
@@ -554,15 +592,17 @@ function loadDash(force){
   const ym=dashYm;
   $('mlabel').textContent='Tháng '+(+ym.slice(5,7))+(ym.slice(0,4)!==todayVN().slice(0,4)?'/'+ym.slice(0,4):'');
   if(force)delete dashCache[ym];
-  if(dashCache[ym]){renderDash(dashCache[ym]);return}
-  $('dashIn').classList.add('loading');
-  if(!$('dashIn').children.length)$('dashIn').innerHTML='<div class="empty">Đang đọc số liệu…</div>';
+  if(!dashCache[ym]&&!force){try{const s=localStorage.getItem('phan_s_'+ym);if(s){const o=JSON.parse(s);o.at=new Date(o.at);o.stale=true;dashCache[ym]=o}}catch(e){}}
+  const c=dashCache[ym];
+  if(c){renderDash(c);if(!c.stale&&Date.now()-c.at<FRESH)return}
+  else{$('dashIn').classList.add('loading');$('dashIn').innerHTML='<div class="empty">Đang đọc số liệu…</div>'}
   if(!hasGAS){$('dashIn').innerHTML='<div class="empty">Chế độ xem thử: chưa kết nối Google Sheets.</div>';return}
   google.script.run.withSuccessHandler(r=>{
-    r.at=new Date();dashCache[r.ym]=r;if(r.ym===dashYm)renderDash(r);
+    r.at=new Date();dashCache[r.ym]=r;try{localStorage.setItem('phan_s_'+r.ym,JSON.stringify(r))}catch(e){}
+    if(r.ym===dashYm)renderDash(r);
   }).withFailureHandler(e=>{
     if(ym!==dashYm)return;$('dashIn').classList.remove('loading');
-    $('dashIn').innerHTML='<div class="empty">Không đọc được số liệu: '+esc(e.message)+'</div>';
+    if(!dashCache[ym])$('dashIn').innerHTML='<div class="empty">Không đọc được số liệu: '+esc(e.message)+'</div>';
   }).getSummary(ym);
 }
 
@@ -673,6 +713,7 @@ function bindTrend(r){
 let rzT;window.addEventListener('resize',()=>{clearTimeout(rzT);rzT=setTimeout(()=>{if(!$('dash').hidden&&dashCache[dashYm])renderDash(dashCache[dashYm])},150)});
 
 $('date').value=todayVN();loadDay();
+if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
 </script>
 </body>
 </html>
